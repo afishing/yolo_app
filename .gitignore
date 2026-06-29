@@ -46,3 +46,14 @@ app.*.map.json
 
 # Local configuration (SDK paths, etc.)
 **/local.properties
+
+# Temporary screenshots
+screenshot*.png
+shot*.png
+
+# Model export artifacts (not needed in repo)
+*.onnx
+*.pt
+*.npy
+yolo11n_saved_model/
+项目配置指南.md
