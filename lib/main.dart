@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:ultralytics_yolo/core/yolo_model_manager.dart';
 import 'package:ultralytics_yolo/ultralytics_yolo.dart';
 
+import 'frame_history.dart';
 import 'model_selection.dart';
 
 void main() {
@@ -61,6 +62,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
   int _detectionCount = 0;
   double _fps = 0.0;
   double? _processingMs;
+  final _history = FrameHistory();
   final List<YOLOResult> _latestResults = [];
 
   // 模型加载/下载状态
@@ -127,6 +129,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
     setState(() {
       _fps = metrics.fps;
       final ms = metrics.processingTimeMs;
+      _history.add(_model.active, metrics.fps, ms);
       _processingMs = ms.isFinite && ms > 0 ? ms : null;
     });
   }
@@ -390,6 +393,11 @@ class _DetectionScreenState extends State<DetectionScreen> {
                       ],
                     ),
                   ),
+                  IconButton(
+                    tooltip: '模型性能对比',
+                    icon: const Icon(Icons.insights, color: Colors.tealAccent),
+                    onPressed: _showPerformance,
+                  ),
                 ],
               ),
             ),
@@ -501,9 +509,55 @@ class _DetectionScreenState extends State<DetectionScreen> {
     );
   }
 
-  String _getModelDisplayName() {
-    final option = _modelOptions.where((o) => o.id == _model.active).firstOrNull;
-    return option?.displayName ?? _model.active;
+  void _showPerformance() {
+    final rows = _history.snapshot();
+    showModalBottomSheet<void>(
+      context: context,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+          children: [
+            Text('模型性能对比', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: 8),
+            const Text('打开时的快照 · 每个模型最近 120 个有效样本。P95 是 95% 样本未超过的处理耗时。'),
+            if (rows.isEmpty)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Text('暂无样本。启动检测并切换模型后，可在这里对比。'),
+              ),
+            for (final row in rows)
+              Card(
+                child: ListTile(
+                  title: Text(_displayName(row.model)),
+                  subtitle: Text(
+                    '${row.samples} 个样本 · 平均 ${row.averageFps.toStringAsFixed(1)} FPS\n'
+                    '中位 ${row.medianMs.toStringAsFixed(1)} ms · P95 ${row.p95Ms.toStringAsFixed(1)} ms',
+                  ),
+                ),
+              ),
+            if (rows.isNotEmpty)
+              TextButton.icon(
+                onPressed: () {
+                  _history.clear();
+                  Navigator.pop(context);
+                },
+                icon: const Icon(Icons.refresh),
+                label: const Text('清空样本并重新统计'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _getModelDisplayName() => _displayName(_model.active);
+
+  String _displayName(String id) {
+    final option = _modelOptions.where((o) => o.id == id).firstOrNull;
+    return option?.displayName ?? id;
   }
 
   Widget _buildControlButton({
