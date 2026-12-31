@@ -1,8 +1,11 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:ultralytics_yolo/core/yolo_model_manager.dart';
 import 'package:ultralytics_yolo/ultralytics_yolo.dart';
+
+import 'model_selection.dart';
 
 void main() {
   runApp(const YoloApp());
@@ -30,13 +33,11 @@ class YoloApp extends StatelessWidget {
 class ModelOption {
   final String id;
   final String displayName;
-  final String size;
   final bool isLocal;
 
   const ModelOption({
     required this.id,
     required this.displayName,
-    required this.size,
     this.isLocal = false,
   });
 }
@@ -53,36 +54,35 @@ class _DetectionScreenState extends State<DetectionScreen> {
   final YOLOViewController _controller = YOLOViewController();
 
   // 默认使用本地模型（无需网络即可启动）
-  String _modelId = 'assets/models/yolo11n.tflite';
+  final _model = ModelSelection('assets/models/yolo11n.tflite');
   YOLOTask _currentTask = YOLOTask.detect;
 
   bool _isDetecting = true;
   int _detectionCount = 0;
   double _fps = 0.0;
+  double? _processingMs;
   final List<YOLOResult> _latestResults = [];
 
   // 模型加载/下载状态
-  bool _isModelLoading = false;
+  bool get _isModelLoading => _model.loading;
   String? _modelErrorMessage;
   double? _downloadProgress; // null = 未在下载, 0.0~1.0 = 下载中
   String? _downloadingModelId;
 
   StreamSubscription<DownloadProgress>? _progressSub;
 
-  // 可选模型列表：全部内置，无需网络
+  // 当前仓库内置了 Android 的 TFLite 模型。
   late final List<ModelOption> _modelOptions = [
     const ModelOption(
       id: 'assets/models/yolo11n.tflite',
       displayName: 'YOLOv11n (float32)',
-      size: 'n',
       isLocal: true,
     ),
     ...YOLO.officialModels(task: YOLOTask.detect).map(
       (id) => ModelOption(
         id: id,
-        displayName: 'YOLO26${id.substring(5)} (int8)',
-        size: id.length > 6 ? id.substring(5, 6) : id.substring(5),
-        isLocal: true,
+        displayName: '${id.replaceFirst('yolo', 'YOLO')} (int8)',
+        isLocal: defaultTargetPlatform == TargetPlatform.android,
       ),
     ),
   ];
@@ -92,9 +92,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
     super.initState();
     // 监听模型下载进度
     _progressSub = YOLOModelManager.downloadProgress.listen((progress) {
-      if (!mounted) return;
-      if (progress.modelId == _downloadingModelId ||
-          _downloadingModelId == null) {
+      if (!mounted || !_isModelLoading) return;
+      if (progress.modelId == _downloadingModelId) {
         setState(() {
           _downloadProgress = progress.fraction;
           if (progress.fraction >= 1.0) {
@@ -114,7 +113,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
   }
 
   void _onResult(List<YOLOResult> results) {
-    if (!mounted) return;
+    if (!mounted || _isModelLoading || !_isDetecting) return;
     setState(() {
       _latestResults
         ..clear()
@@ -124,15 +123,17 @@ class _DetectionScreenState extends State<DetectionScreen> {
   }
 
   void _onPerformanceMetrics(YOLOPerformanceMetrics metrics) {
-    if (!mounted) return;
-    setState(() => _fps = metrics.fps);
+    if (!mounted || _isModelLoading || !_isDetecting) return;
+    setState(() {
+      _fps = metrics.fps;
+      final ms = metrics.processingTimeMs;
+      _processingMs = ms.isFinite && ms > 0 ? ms : null;
+    });
   }
 
   void _onModelLoad(String modelPath, YOLOTask? task) {
-    if (!mounted) return;
+    if (!mounted || !_model.complete(modelPath, success: true)) return;
     setState(() {
-      _isModelLoading = false;
-      _modelErrorMessage = null;
       _downloadProgress = null;
       _downloadingModelId = null;
       if (task != null) _currentTask = task;
@@ -140,9 +141,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
   }
 
   void _onModelError(Object error, String modelPath, YOLOTask? task) {
-    if (!mounted) return;
+    if (!mounted || !_model.complete(modelPath, success: false)) return;
     setState(() {
-      _isModelLoading = false;
       _modelErrorMessage = '模型加载失败: $error';
       _downloadProgress = null;
       _downloadingModelId = null;
@@ -150,7 +150,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
   }
 
   Future<void> _switchModel() async {
-    if (!mounted) return;
+    if (!mounted || _isModelLoading) return;
 
     final selected = await showModalBottomSheet<String>(
       context: context,
@@ -166,7 +166,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
               ),
             ),
             ..._modelOptions.map((option) {
-              final isSelected = option.id == _modelId;
+              final isSelected = option.id == _model.active;
               return ListTile(
                 leading: Icon(
                   isSelected
@@ -202,21 +202,17 @@ class _DetectionScreenState extends State<DetectionScreen> {
       },
     );
 
-    if (selected != null && selected != _modelId) {
-      setState(() {
-        _modelId = selected;
-        _isModelLoading = true;
-        _modelErrorMessage = null;
-        _downloadProgress = null;
-        // 如果是在线模型，记录下载 ID 以跟踪进度
-        if (!selected.startsWith('assets/')) {
-          _downloadingModelId = selected;
-        }
-      });
-
-      // switchModel 会自动处理模型解析和下载
-      await _controller.switchModel(selected, YOLOTask.detect);
-    }
+    if (!mounted || selected == null || !_model.request(selected)) return;
+    // YOLOView 根据 modelPath 变化切换模型。手动再调用一次会重复加载。
+    setState(() {
+      _modelErrorMessage = null;
+      _downloadProgress = null;
+      _downloadingModelId = selected.startsWith('assets/') ? null : selected;
+      _latestResults.clear();
+      _detectionCount = 0;
+      _fps = 0;
+      _processingMs = null;
+    });
   }
 
   void _toggleDetection() {
@@ -236,7 +232,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
           // YOLO 实时摄像头视图
           Positioned.fill(
             child: YOLOView(
-              modelPath: _modelId,
+              modelPath: _model.target,
               task: _currentTask,
               controller: _controller,
               onResult: _onResult,
@@ -288,7 +284,7 @@ class _DetectionScreenState extends State<DetectionScreen> {
                         ),
                         const SizedBox(height: 8),
                         Text(
-                          _modelId,
+                          _model.target,
                           style: const TextStyle(
                               color: Colors.white54, fontSize: 12),
                         ),
@@ -384,7 +380,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
                               ),
                         ),
                         Text(
-                          '模型: ${_getModelDisplayName()} | 检测到: $_detectionCount 个目标 | FPS: ${_fps.toStringAsFixed(1)}',
+                          '模型: ${_getModelDisplayName()} | 检测到: $_detectionCount 个目标 | FPS: ${_fps.toStringAsFixed(1)}'
+                          '${_processingMs == null ? '' : ' | 处理: ${_processingMs!.toStringAsFixed(1)} ms'}',
                           style: Theme.of(context)
                               .textTheme
                               .bodySmall
@@ -505,8 +502,8 @@ class _DetectionScreenState extends State<DetectionScreen> {
   }
 
   String _getModelDisplayName() {
-    final option = _modelOptions.where((o) => o.id == _modelId).firstOrNull;
-    return option?.displayName ?? _modelId;
+    final option = _modelOptions.where((o) => o.id == _model.active).firstOrNull;
+    return option?.displayName ?? _model.active;
   }
 
   Widget _buildControlButton({
